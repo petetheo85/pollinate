@@ -1,7 +1,8 @@
 """Sole module communicating with an LLM provider. Current implementation uses Google's SDK."""
 
 import logging
-from typing import Optional, Tuple, Type, TypeVar
+import time
+from typing import Callable, Optional, Tuple, Type, TypeVar
 
 from pydantic import BaseModel
 
@@ -66,14 +67,35 @@ def _is_retriable(exc: Exception, code: Optional[int]) -> bool:
     return False
 
 
+def _needs_backoff(exc: Exception, code: Optional[int]) -> bool:
+    """Returns True for transient provider/transport failures that warrant backoff before retry."""
+    import httpx
+
+    if isinstance(exc, (httpx.TimeoutException, TimeoutError, httpx.NetworkError, ConnectionError)):
+        return True
+
+    if code is not None:
+        return code == 429 or (500 <= code < 600)
+
+    return False
+
+
 class DefaultLLMProvider:
     """Default provider implementation using Google's GenAI SDK."""
 
-    def __init__(self, model_name: str, api_key: str = LLM_API_KEY) -> None:
+    def __init__(
+        self,
+        model_name: str,
+        api_key: str = LLM_API_KEY,
+        clock: Optional[Callable[[], float]] = None,
+        sleep: Optional[Callable[[float], None]] = None,
+    ) -> None:
         if not model_name or not model_name.strip():
             raise ValueError("model_name is required.")
         self.model_name = model_name.strip()
         self.api_key = api_key
+        self._clock = clock
+        self._sleep = sleep
         self._client = None
 
     def _get_client(self):
@@ -82,7 +104,14 @@ class DefaultLLMProvider:
             if not self.api_key:
                 raise ValueError("LLM_API_KEY is not configured.")
             from google import genai
-            self._client = genai.Client(api_key=self.api_key)
+            from google.genai import types
+
+            # HttpOptions.timeout expects milliseconds; 0 is treated as falsy/infinite by the SDK
+            default_timeout_ms = max(1, int(round(config.LLM_TIMEOUT_SECONDS * 1000)))
+            self._client = genai.Client(
+                api_key=self.api_key,
+                http_options=types.HttpOptions(timeout=default_timeout_ms),
+            )
         return self._client
 
     def generate_structured(
@@ -90,20 +119,48 @@ class DefaultLLMProvider:
         prompt: str,
         response_schema: Type[T],
         max_retries: int = RETRY_LIMIT,
+        timeout_seconds: Optional[float] = None,
+        deadline_seconds: Optional[float] = None,
     ) -> T:
         from google.genai import types
+
+        per_call_timeout = config.LLM_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
+        total_budget = config.TOTAL_DEADLINE_SECONDS if deadline_seconds is None else deadline_seconds
+
+        if per_call_timeout <= 0:
+            raise ValueError("timeout_seconds must be positive.")
+        if max_retries < 1:
+            raise ValueError("max_retries must be at least 1.")
+        if total_budget <= 0:
+            raise LLMError("LLM request deadline exceeded before attempt could start.")
+
+        clock = self._clock or time.monotonic
+        sleep = self._sleep or time.sleep
+        deadline_at = clock() + total_budget
 
         client = self._get_client()
         last_error_msg: Optional[str] = None
         immediate_error_msg: Optional[str] = None
+        attempts_made = 0
+        deadline_exceeded = False
 
         for attempt in range(max_retries):
+            remaining = deadline_at - clock()
+            if remaining <= 0:
+                deadline_exceeded = True
+                break
+
+            attempt_timeout = min(per_call_timeout, remaining)
+            # SDK HttpOptions.timeout is milliseconds and treats 0 as infinite timeout
+            timeout_ms = max(1, int(round(attempt_timeout * 1000)))
+            attempts_made = attempt + 1
             raw_err: Optional[Exception] = None
             try:
                 gen_config = types.GenerateContentConfig(
                     response_mime_type="application/json",
                     response_schema=response_schema,
                     temperature=0.2,
+                    http_options=types.HttpOptions(timeout=timeout_ms),
                 )
                 response = client.models.generate_content(
                     model=self.model_name,
@@ -170,9 +227,31 @@ class DefaultLLMProvider:
                 last_error_msg = f"({status_part}{err_cls}) {sanitized_body}"
                 logger.warning("Structured generation attempt %d failed: %s", attempt + 1, last_error_msg)
 
+                if attempt + 1 < max_retries:
+                    remaining = deadline_at - clock()
+                    if remaining <= 0:
+                        deadline_exceeded = True
+                        break
+                    if _needs_backoff(raw_err, code):
+                        delay = min(
+                            config.RETRY_BACKOFF_BASE_SECONDS * (2 ** attempt),
+                            config.RETRY_BACKOFF_MAX_SECONDS,
+                        )
+                        # Skip sleeping when no time budget would remain for another attempt
+                        if delay >= remaining:
+                            deadline_exceeded = True
+                            break
+                        sleep(delay)
+
         # Raise LLMError strictly outside except blocks to guarantee __context__ is None
         if immediate_error_msg is not None:
             raise LLMError(immediate_error_msg)
+
+        if deadline_exceeded:
+            detail = f": {last_error_msg}" if last_error_msg else ""
+            raise LLMError(
+                f"LLM request exceeded deadline after {attempts_made} attempt(s){detail}"
+            )
 
         raise LLMError(
             f"Failed to generate valid structured response after {max_retries} attempts: {last_error_msg}"
@@ -202,11 +281,28 @@ def generate_structured(
     prompt: str,
     response_schema: Type[T],
     max_retries: int = RETRY_LIMIT,
+    timeout_seconds: Optional[float] = None,
+    deadline_seconds: Optional[float] = None,
 ) -> T:
     """Generates a structured Pydantic object using the configured provider."""
-    return get_provider().generate_structured(prompt, response_schema, max_retries=max_retries)
+    return get_provider().generate_structured(
+        prompt,
+        response_schema,
+        max_retries=max_retries,
+        timeout_seconds=timeout_seconds,
+        deadline_seconds=deadline_seconds,
+    )
 
 
-def analyze_and_draft_post(prompt: str) -> InlineAnalysisResult:
+def analyze_and_draft_post(
+    prompt: str,
+    timeout_seconds: Optional[float] = None,
+    deadline_seconds: Optional[float] = None,
+) -> InlineAnalysisResult:
     """Performs unified post extraction, existing comment summary, scoring, and 3-angle drafting."""
-    return generate_structured(prompt, InlineAnalysisResult)
+    return generate_structured(
+        prompt,
+        InlineAnalysisResult,
+        timeout_seconds=timeout_seconds,
+        deadline_seconds=deadline_seconds,
+    )

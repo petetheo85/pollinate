@@ -26,6 +26,21 @@ class FakeResponse:
         self.parsed = parsed
 
 
+class FakeClock:
+    """Deterministic monotonic clock and sleep recorder for retry/deadline tests."""
+
+    def __init__(self, initial: float = 0.0) -> None:
+        self.now = initial
+        self.sleeps: list[float] = []
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
 @pytest.fixture(autouse=True)
 def restore_provider():
     orig = llm._ACTIVE_PROVIDER
@@ -33,8 +48,18 @@ def restore_provider():
     llm._ACTIVE_PROVIDER = orig
 
 
-def create_provider_with_fake_client(api_key: str = "fake_key_123456789012345678", model: str = "test-model"):
-    provider = DefaultLLMProvider(model_name=model, api_key=api_key)
+def create_provider_with_fake_client(
+    api_key: str = "fake_key_123456789012345678",
+    model: str = "test-model",
+    clock: FakeClock | None = None,
+):
+    fake_clock = clock or FakeClock()
+    provider = DefaultLLMProvider(
+        model_name=model,
+        api_key=api_key,
+        clock=fake_clock,
+        sleep=fake_clock.sleep,
+    )
     fake_client = MagicMock()
     provider._client = fake_client
     return provider, fake_client
@@ -345,6 +370,135 @@ def test_schema_valid_three_distinct_angles_parses():
     assert res.author_name == "Alice"
     assert res.author_headline_or_company == "VP of AI"
     assert len(res.drafts) == 3
+
+
+def test_http_timeout_passed_in_milliseconds_to_client_and_request(monkeypatch):
+    from google import genai
+
+    created_kwargs = []
+    fake_client = MagicMock()
+    fake_client.models.generate_content.return_value = FakeResponse(text='{"message": "ok"}')
+
+    def fake_client_factory(**kwargs):
+        created_kwargs.append(kwargs)
+        return fake_client
+
+    monkeypatch.setattr(genai, "Client", fake_client_factory)
+
+    provider = DefaultLLMProvider(
+        model_name="test-model",
+        api_key="fake_key_123456789012345678",
+        clock=FakeClock(),
+        sleep=lambda _: None,
+    )
+    res = provider.generate_structured("test prompt", SampleSchema)
+    assert res.message == "ok"
+
+    assert len(created_kwargs) == 1
+    assert created_kwargs[0]["http_options"].timeout == int(round(config.LLM_TIMEOUT_SECONDS * 1000))
+
+    call_config = fake_client.models.generate_content.call_args.kwargs["config"]
+    assert call_config.http_options.timeout == int(round(config.LLM_TIMEOUT_SECONDS * 1000))
+
+
+def test_deadline_caps_per_attempt_timeout_and_stops_exhausted_retries():
+    clock = FakeClock()
+    provider, fake_client = create_provider_with_fake_client(clock=clock)
+
+    def slow_timeout_then_ok(**kwargs):
+        # First call takes 18s out of a 20s deadline and times out
+        clock.now += 18.0
+        raise httpx.ReadTimeout("Timed out")
+
+    fake_client.models.generate_content.side_effect = slow_timeout_then_ok
+
+    # Remaining after attempt 1 is 2.0s; backoff 0.5s leaves 1.5s for attempt 2
+    # Wait: attempt 2 will also consume 18s and fail; remaining <= 0 stops before attempt 3
+    with pytest.raises(LLMError, match="exceeded deadline after 2 attempt"):
+        provider.generate_structured(
+            "test prompt",
+            SampleSchema,
+            max_retries=3,
+            timeout_seconds=30.0,
+            deadline_seconds=20.0,
+        )
+
+    assert fake_client.models.generate_content.call_count == 2
+    first_timeout_ms = fake_client.models.generate_content.call_args_list[0].kwargs["config"].http_options.timeout
+    second_timeout_ms = fake_client.models.generate_content.call_args_list[1].kwargs["config"].http_options.timeout
+    assert first_timeout_ms == 20000
+    assert second_timeout_ms == 1500
+    assert clock.sleeps == [0.5]
+
+
+def test_non_positive_deadline_fails_immediately_with_zero_calls():
+    provider, fake_client = create_provider_with_fake_client()
+
+    with pytest.raises(LLMError, match="deadline exceeded before attempt could start"):
+        provider.generate_structured("test prompt", SampleSchema, deadline_seconds=0.0)
+
+    assert fake_client.models.generate_content.call_count == 0
+
+
+def test_transient_failures_use_bounded_exponential_backoff():
+    clock = FakeClock()
+    provider, fake_client = create_provider_with_fake_client(clock=clock)
+    fake_client.models.generate_content.side_effect = errors.ServerError(
+        503, {"error": {"message": "Unavailable", "status": "UNAVAILABLE"}}
+    )
+
+    with pytest.raises(LLMError, match="Failed to generate valid structured response after 6 attempts"):
+        provider.generate_structured(
+            "test prompt",
+            SampleSchema,
+            max_retries=6,
+            deadline_seconds=100.0,
+        )
+
+    assert fake_client.models.generate_content.call_count == 6
+    assert clock.sleeps == [0.5, 1.0, 2.0, 4.0, 4.0]
+
+
+def test_parse_failure_retries_without_backoff_sleep():
+    clock = FakeClock()
+    provider, fake_client = create_provider_with_fake_client(clock=clock)
+    fake_client.models.generate_content.side_effect = [
+        FakeResponse(text="not json"),
+        FakeResponse(text='{"message": "ok"}'),
+    ]
+
+    result = provider.generate_structured("test prompt", SampleSchema, max_retries=3)
+    assert result.message == "ok"
+    assert clock.sleeps == []
+
+
+def test_backoff_does_not_sleep_past_deadline_and_preserves_error_hygiene():
+    secret_key = "SUPER_SECRET_KEY_THAT_MUST_NEVER_LEAK"
+    clock = FakeClock()
+    provider, fake_client = create_provider_with_fake_client(api_key=secret_key, clock=clock)
+
+    def fail_after_delay(**kwargs):
+        clock.now += 0.7
+        raise httpx.ConnectError(f"Connection failed for {secret_key}")
+
+    fake_client.models.generate_content.side_effect = fail_after_delay
+
+    # Deadline 1.0s: attempt 1 leaves 0.3s, which is <= 0.5s backoff so retry must not sleep
+    with pytest.raises(LLMError) as exc_info:
+        provider.generate_structured(
+            "test prompt",
+            SampleSchema,
+            max_retries=3,
+            timeout_seconds=5.0,
+            deadline_seconds=1.0,
+        )
+
+    err = exc_info.value
+    assert fake_client.models.generate_content.call_count == 1
+    assert clock.sleeps == []
+    assert secret_key not in str(err)
+    assert err.__cause__ is None
+    assert err.__context__ is None
 
 
 @pytest.mark.integration

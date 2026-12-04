@@ -3,7 +3,7 @@
 from datetime import datetime, timezone
 import logging
 import time
-from typing import Optional
+from typing import Callable, Optional
 
 from sqlmodel import Session, delete
 
@@ -67,13 +67,16 @@ def generate_inline_drafts(
     post_id: int,
     session: Session,
     guidance: Optional[str] = None,
+    clock: Optional[Callable[[], float]] = None,
 ) -> DraftResponse:
     """Extracts post metadata, scores opportunity, and generates 3 grounded comment drafts."""
     post = session.get(Post, post_id)
     if not post:
         raise ValueError(f"Post {post_id} not found.")
 
-    start_time = time.monotonic()
+    now = clock or time.monotonic
+    start_time = now()
+    deadline_at = start_time + TOTAL_DEADLINE_SECONDS
     profile = load_profile()
 
     try:
@@ -86,7 +89,7 @@ def generate_inline_drafts(
             prior_comments=None,
             guidance=guidance,
         )
-        result = analyze_and_draft_post(prompt)
+        result = analyze_and_draft_post(prompt, deadline_seconds=TOTAL_DEADLINE_SECONDS)
 
         # Normalize and resolve author record
         author = get_or_create_author(
@@ -124,9 +127,9 @@ def generate_inline_drafts(
                 last_interaction_at=author.last_interaction_at,
             )
 
-            # Repeat author: regenerate drafts including previous comments if under total deadline
-            elapsed = time.monotonic() - start_time
-            if elapsed < TOTAL_DEADLINE_SECONDS:
+            # Repeat author: regenerate drafts including previous comments within remaining deadline
+            remaining = deadline_at - now()
+            if remaining > 0:
                 priors = get_recent_author_comments(
                     session=session,
                     author_id=author.id,
@@ -141,7 +144,14 @@ def generate_inline_drafts(
                         prior_comments=priors,
                         guidance=guidance,
                     )
-                    result = analyze_and_draft_post(repeat_prompt)
+                    try:
+                        result = analyze_and_draft_post(repeat_prompt, deadline_seconds=remaining)
+                    except LLMError as exc:
+                        logger.warning(
+                            "Repeat-author refinement failed for post %s; falling back to initial drafts: %s",
+                            post.id,
+                            exc,
+                        )
 
         # Replace existing drafts if regenerating
         session.exec(delete(Draft).where(Draft.post_id == post.id))
