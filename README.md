@@ -93,3 +93,8 @@ Run the test suite (unit, FastAPI endpoint, SQLite state machine, static checks,
 - **Single-user local state**: Uses a single local SQLite file (`pollinate.db`) and runs `/draft` and `/regenerate` synchronously per request under the `30s` call / `60s` total budget.
 - **Unpacked extension**: Distributed via Chrome Developer mode (`Load unpacked`); extension code edits require a manual reload in `chrome://extensions`.
 - **Feed duplicate matching**: Posts captured directly from `linkedin.com/feed` have no activity ID in the URL, so duplicate warnings rely on normalized post-body hashing alone.
+
+## Planned
+
+- **Multi-provider LLM support**: Add adapters behind `llm.py` so users can supply API keys for Anthropic, OpenAI, or OpenAI-compatible endpoints in addition to Gemini.
+- **Hosted backend & packaged extension**: Offer a hosted FastAPI service and multi-user storage alongside a packaged Chrome Web Store release, while retaining the `127.0.0.1` setup for local-only operation.
