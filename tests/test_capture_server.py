@@ -207,6 +207,69 @@ def test_invalid_transition_returns_409(server_client):
     assert resp.status_code == 409
 
 
+@pytest.mark.parametrize(
+    "initial_status,initial_comment,initial_count",
+    [
+        (PostStatus.CAPTURED.value, None, 0),
+        (PostStatus.SKIPPED.value, None, 0),
+        (PostStatus.POSTED.value, "Already posted comment", 1),
+    ],
+)
+def test_rejected_posted_transition_does_not_mutate_author_or_post(
+    server_client, initial_status, initial_comment, initial_count
+):
+    client, db_file = server_client
+
+    with Session(get_engine(str(db_file))) as session:
+        original_author = Author(
+            name="Original Author",
+            key="original author",
+            comments_posted=initial_count,
+        )
+        session.add(original_author)
+        session.commit()
+        session.refresh(original_author)
+
+        post = Post(
+            url=f"https://linkedin.com/post/rejected-{initial_status}",
+            raw_text="sample text",
+            status=initial_status,
+            final_comment=initial_comment,
+            author_id=original_author.id,
+        )
+        session.add(post)
+        session.commit()
+        session.refresh(post)
+        post_id = post.id
+        original_author_id = original_author.id
+        original_posted_at = post.posted_at
+
+    resp = client.post(
+        f"/posts/{post_id}/posted",
+        json={
+            "final_comment": "Attempted overwrite",
+            "author_name": "Replacement Author",
+        },
+        headers=auth_headers(),
+    )
+    assert resp.status_code == 409
+
+    with Session(get_engine(str(db_file))) as session:
+        fresh_post = session.get(Post, post_id)
+        assert fresh_post.status == initial_status
+        assert fresh_post.author_id == original_author_id
+        assert fresh_post.final_comment == initial_comment
+        assert fresh_post.posted_at == original_posted_at
+
+        fresh_original = session.get(Author, original_author_id)
+        assert fresh_original.comments_posted == initial_count
+
+        replacement = session.exec(
+            select(Author).where(Author.key == "replacement author")
+        ).first()
+        assert replacement is None
+
+
 def test_skip_works(server_client):
     client, db_file = server_client
 

@@ -14,7 +14,6 @@ from config import BIND_HOST, CAPTURE_PORT, MAX_SELECTION_CHARS, MIN_SELECTION_C
 from db import (
     InvalidStatusTransitionError,
     get_engine,
-    get_or_create_author,
     init_db,
     transition_post_status,
 )
@@ -230,20 +229,13 @@ def mark_post_posted(
             detail=f"Post {post_id} not found.",
         )
 
-    # Re-link post to author if user provided or corrected the author name
-    if req.author_name and req.author_name.strip():
-        author = get_or_create_author(session, req.author_name.strip())
-        post.author_id = author.id
-        session.add(post)
-        session.commit()
-        session.refresh(post)
-
     try:
         updated = transition_post_status(
             session,
             post_id,
             PostStatus.POSTED,
             final_comment=req.final_comment,
+            author_name=req.author_name,
         )
         return {"post_id": updated.id, "status": updated.status}
     except InvalidStatusTransitionError as exc:

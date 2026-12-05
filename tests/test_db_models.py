@@ -282,6 +282,52 @@ def test_posting_nameless_author_does_not_increment_comments_posted(test_db_sess
     assert author.last_interaction_at is None
 
 
+def test_transition_post_status_relinks_author_atomically_and_guards_invalid_transition(test_db_session):
+    original_author = get_or_create_author(test_db_session, "Initial Author")
+    captured_post = Post(
+        url="https://example.com/captured-relink",
+        raw_text="raw",
+        status=PostStatus.CAPTURED.value,
+        author_id=original_author.id,
+    )
+    drafted_post = Post(
+        url="https://example.com/drafted-relink",
+        raw_text="raw",
+        status=PostStatus.DRAFTED.value,
+        author_id=original_author.id,
+    )
+    test_db_session.add(captured_post)
+    test_db_session.add(drafted_post)
+    test_db_session.commit()
+
+    with pytest.raises(InvalidStatusTransitionError):
+        transition_post_status(
+            test_db_session,
+            captured_post.id,
+            PostStatus.POSTED,
+            final_comment="Rejected comment",
+            author_name="Never Created Author",
+        )
+
+    test_db_session.refresh(captured_post)
+    assert captured_post.author_id == original_author.id
+    assert test_db_session.exec(select(Author).where(Author.key == "never created author")).first() is None
+
+    updated = transition_post_status(
+        test_db_session,
+        drafted_post.id,
+        PostStatus.POSTED,
+        final_comment="Accepted comment",
+        author_name="Dr. Corrected Author",
+    )
+    corrected = test_db_session.exec(select(Author).where(Author.key == "corrected author")).first()
+    test_db_session.refresh(original_author)
+    assert corrected is not None
+    assert updated.author_id == corrected.id
+    assert corrected.comments_posted == 1
+    assert original_author.comments_posted == 0
+
+
 def test_author_prior_comments_ordering_limit_and_author_isolation(test_db_session):
     author1 = get_or_create_author(test_db_session, "Target Author")
     author2 = get_or_create_author(test_db_session, "Other Author")

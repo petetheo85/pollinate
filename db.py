@@ -179,6 +179,7 @@ def get_or_create_author(
     session: Session,
     name: str,
     headline_or_company: Optional[str] = "",
+    commit: bool = True,
 ) -> Author:
     """Finds an existing author by normalized key or creates a new record."""
     clean_name = normalize_author_name(name)
@@ -191,8 +192,11 @@ def get_or_create_author(
             author.headline_or_company = headline_or_company.strip()
             author.updated_at = utc_now()
             session.add(author)
-            session.commit()
-            session.refresh(author)
+            if commit:
+                session.commit()
+                session.refresh(author)
+            else:
+                session.flush()
         return author
 
     author = Author(
@@ -205,8 +209,11 @@ def get_or_create_author(
         updated_at=utc_now(),
     )
     session.add(author)
-    session.commit()
-    session.refresh(author)
+    if commit:
+        session.commit()
+        session.refresh(author)
+    else:
+        session.flush()
     return author
 
 
@@ -316,8 +323,9 @@ def transition_post_status(
     post_id: int,
     target_status: PostStatus,
     final_comment: Optional[str] = None,
+    author_name: Optional[str] = None,
 ) -> Post:
-    """Enforces strict status transitions (captured -> drafted -> posted/skipped)."""
+    """Enforces strict status transitions and commits post and optional author updates atomically."""
     post = session.get(Post, post_id)
     if not post:
         raise PollinateDBError(f"Post with id {post_id} not found.")
@@ -336,27 +344,36 @@ def transition_post_status(
         if not final_comment or not final_comment.strip():
             raise ValueError("final_comment is required and cannot be empty when posting.")
 
-    now = utc_now()
-    post.status = target
-    post.updated_at = now
+    try:
+        now = utc_now()
+        post.status = target
+        post.updated_at = now
 
-    if target == PostStatus.POSTED.value:
-        post.posted_at = now
-        post.final_comment = final_comment.strip()
+        if target == PostStatus.POSTED.value:
+            if author_name and author_name.strip():
+                relinked_author = get_or_create_author(
+                    session,
+                    author_name.strip(),
+                    commit=False,
+                )
+                post.author_id = relinked_author.id
 
-        if post.author_id:
-            author = session.get(Author, post.author_id)
-            # Anonymous captures must not accumulate interaction tallies or contaminate repeat author tracking
-            if author and author.key != "unknown":
-                author.comments_posted += 1
-                author.last_interaction_at = now
-                author.updated_at = now
-                session.add(author)
+            post.posted_at = now
+            post.final_comment = final_comment.strip()
 
-    elif target == PostStatus.DRAFTED.value:
-        pass
+            if post.author_id:
+                author = session.get(Author, post.author_id)
+                # Anonymous captures must not accumulate interaction tallies or contaminate repeat author tracking
+                if author and author.key != "unknown":
+                    author.comments_posted += 1
+                    author.last_interaction_at = now
+                    author.updated_at = now
+                    session.add(author)
 
-    session.add(post)
-    session.commit()
-    session.refresh(post)
-    return post
+        session.add(post)
+        session.commit()
+        session.refresh(post)
+        return post
+    except Exception:
+        session.rollback()
+        raise
