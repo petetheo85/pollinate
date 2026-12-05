@@ -62,6 +62,39 @@ function showView(viewId) {
   }
 }
 
+function renderDuplicateBanner(bannerEl, warning) {
+  if (!warning) {
+    bannerEl.replaceChildren();
+    bannerEl.style.display = "none";
+    return;
+  }
+
+  const postDate = new Date(warning.posted_at).toLocaleDateString();
+  const label = document.createElement("strong");
+  label.textContent = `Already commented on ${postDate}:`;
+
+  const commentText = document.createElement("em");
+  commentText.textContent = `"${warning.final_comment || ""}"`;
+
+  bannerEl.replaceChildren(
+    document.createTextNode("⚠️ "),
+    label,
+    document.createElement("br"),
+    commentText
+  );
+  bannerEl.style.display = "block";
+}
+
+function renderDraftInsight(insightEl, insightText) {
+  const label = document.createElement("strong");
+  label.textContent = "Adds beyond existing:";
+
+  const body = document.createElement("span");
+  body.textContent = insightText || "Original insight";
+
+  insightEl.replaceChildren(label, body);
+}
+
 function renderPost(data) {
   if (!data) return;
   currentPostData = data;
@@ -88,19 +121,12 @@ function renderPost(data) {
   }
 
   // Duplicate Warning
-  const dupBanner = document.getElementById("duplicate-banner");
-  if (data.duplicate_warning) {
-    const postDate = new Date(data.duplicate_warning.posted_at).toLocaleDateString();
-    dupBanner.innerHTML = `⚠️ <strong>Already commented on ${postDate}:</strong><br><em>"${data.duplicate_warning.final_comment}"</em>`;
-    dupBanner.style.display = "block";
-  } else {
-    dupBanner.style.display = "none";
-  }
+  renderDuplicateBanner(document.getElementById("duplicate-banner"), data.duplicate_warning);
 
   // Drafts
   const drafts = data.drafts || [];
   const tabsContainer = document.getElementById("tabs-container");
-  tabsContainer.innerHTML = "";
+  tabsContainer.replaceChildren();
 
   drafts.forEach((draft, idx) => {
     const btn = document.createElement("button");
@@ -134,8 +160,7 @@ function renderActiveDraft() {
     return;
   }
   const draft = currentPostData.drafts[currentDraftIndex];
-  const insightEl = document.getElementById("draft-insight");
-  insightEl.innerHTML = `<strong>Adds beyond existing:</strong> ${draft.adds_beyond_existing || "Original insight"}`;
+  renderDraftInsight(document.getElementById("draft-insight"), draft.adds_beyond_existing);
 
   const editor = document.getElementById("draft-text");
   editor.value = userEditedDrafts[currentDraftIndex] !== undefined
